@@ -76,62 +76,89 @@ install_desktop() {
 }
 
 # ── docker ───────────────────────────────────────────────────────────────────
+# jamovi's own route (jamovi >= 28.4), as in the jamovi-skill template: the
+# jamovi compiler on this machine builds combo/ in a throwaway container off the
+# running container's image and hands the .jmo to the server over its stdin,
+# which installs it into $HOME/.jamovi/modules in the container. Nothing is
+# added to the image. Needs here: docker, node, and a jamovi-src checkout at
+# the image's version beside this repo (or JMC_COMPILER=/path/to/jamovi-compiler).
+# The container must run upstream's docker-compose.yaml (stdin_open and
+# --stdin-slave), and the Docker VM must see this repo read-write. To keep the
+# module across 'down'/'up', mount a volume at /root/.jamovi (jamovi-skill's
+# scripts/docker-setup.sh).
+find_compiler() {
+  local c
+  for c in "${JMC_COMPILER:-}" "$ROOT/../jamovi-src/jamovi-compiler" "$ROOT/tools/jamovi-src/jamovi-compiler"; do
+    [ -n "$c" ] && [ -f "$c/index.js" ] && [ -f "$c/docker.js" ] && { (cd "$c" && pwd); return 0; }
+  done
+  return 1
+}
+
 install_docker() {
+  local JMC CHOME MDIR OLD NEW i TMP patched f
   if ! docker ps --format '{{.Names}}' 2>/dev/null | grep -qx "$CONTAINER"; then
     echo "!! docker: container '$CONTAINER' is not running — skipping"
     return 0
   fi
-
-  if ! docker exec "$CONTAINER" sh -c 'command -v jmc >/dev/null 2>&1'; then
-    echo "!! docker: jmc is not in the container." >&2
-    echo "!! Install the jamovi compiler in the image before using this target." >&2
+  JMC="$(find_compiler)" || {
+    echo "!! docker: no jamovi-compiler with docker support (jamovi >= 28.4) found." >&2
+    echo "!! Clone jamovi/jamovi beside this repo as jamovi-src, or set JMC_COMPILER." >&2
+    return 1; }
+  command -v node >/dev/null || { echo "!! docker: node is needed on this machine" >&2; return 1; }
+  if [ ! -d "$JMC/node_modules" ]; then
+    echo ">> docker: installing the compiler's npm dependencies (once)"
+    ( cd "$JMC" && npm install --no-audit --no-fund >/dev/null ) || return 1
+  fi
+  if [ "$(docker inspect -f '{{.Config.OpenStdin}}' "$CONTAINER")" != true ]; then
+    echo "!! docker: '$CONTAINER' was not started with stdin open (--stdin-slave);" >&2
+    echo "!! start it with jamovi-src's docker-compose.yaml" >&2
     return 1
   fi
 
-  echo ">> docker: copying source into $CONTAINER"
-  # --no-mac-metadata/--no-xattrs: AppleDouble ._ files otherwise land in the
-  # container and jmc tries to compile them.
-  tar --no-mac-metadata --no-xattrs -C "$HERE" -cf - DESCRIPTION NAMESPACE R jamovi \
-    | docker exec -i "$CONTAINER" sh -c \
-        "rm -rf /tmp/${MODULE}-src && mkdir -p /tmp/${MODULE}-src && tar -C /tmp/${MODULE}-src -xf -"
+  CHOME="$(docker exec "$CONTAINER" sh -c 'echo $HOME')"
+  MDIR="$CHOME/.jamovi/modules/$MODULE"
+  OLD="$(docker exec "$CONTAINER" sh -c "grep '^build-time' '$MDIR/jamovi.yaml' 2>/dev/null" || true)"
 
-  echo ">> docker: jmc --install"
-  docker exec -i "$CONTAINER" bash -s <<INCONTAINER
-set -euo pipefail
-source /usr/lib/jamovi/bin/env.conf 2>/dev/null || true
-RHOME="\${R_HOME:-\$(R RHOME 2>/dev/null || true)}"
-[ -n "\$RHOME" ] || { echo "   error: no R in the container" >&2; exit 1; }
-RLIBS=/usr/lib/jamovi/modules/base/R
+  echo ">> docker: building $MODULE $VERSION in $(docker inspect -f '{{.Config.Image}}' "$CONTAINER")"
+  node "$JMC/index.js" --install "$HERE" --home "docker:$CONTAINER" || return 1
+  rm -f "$HERE/.jmc-docker.jmo"   # the build container's artifact, already handed over
 
-jmc --install /tmp/${MODULE}-src \\
-    --to /usr/lib/jamovi/modules \\
-    --rhome "\$RHOME" \\
-    --rlibs "\$RLIBS" \\
-    --patch-version --skip-deps
-
-[ -f /usr/lib/jamovi/modules/${MODULE}/jamovi.yaml ] || {
-  echo "   error: jmc did not install ${MODULE}" >&2; exit 1; }
-INCONTAINER
+  # the server installs it asynchronously after reading its stdin
+  NEW=""
+  for i in $(seq 1 60); do
+    NEW="$(docker exec "$CONTAINER" sh -c "grep '^build-time' '$MDIR/jamovi.yaml' 2>/dev/null" || true)"
+    [ -n "$NEW" ] && [ "$NEW" != "$OLD" ] && break
+    sleep 1
+  done
+  if [ -z "$NEW" ] || [ "$NEW" = "$OLD" ]; then
+    echo "!! docker: jamovi has not installed the new $MODULE after 60 s (docker logs $CONTAINER)" >&2
+    return 1
+  fi
 
   echo ">> docker: fixing addonFor in the container's installed module (jmc drops it there too)"
-  local TMP
   TMP="$(mktemp -d)"
-  local patched=0
+  patched=0
   for f in jamovi.yaml jamovi-full.yaml; do
-    if docker cp "$CONTAINER:/usr/lib/jamovi/modules/$MODULE/$f" "$TMP/$f" >/dev/null 2>&1; then
+    if docker cp "$CONTAINER:$MDIR/$f" "$TMP/$f" >/dev/null 2>&1; then
       patched=1
     fi
   done
   if [ "$patched" = 1 ]; then
     python3 "$ROOT/tools/fix-addon-menu.py" "$HERE/jamovi" "$TMP" - "$MODULE"
     for f in jamovi.yaml jamovi-full.yaml; do
-      [ -f "$TMP/$f" ] && docker cp "$TMP/$f" "$CONTAINER:/usr/lib/jamovi/modules/$MODULE/$f" >/dev/null
+      [ -f "$TMP/$f" ] && docker cp "$TMP/$f" "$CONTAINER:$MDIR/$f" >/dev/null
     done
   fi
   rm -rf "$TMP"
 
-  echo ">> docker: restarting $CONTAINER to load the module"
+  # the server read the module's yaml when it installed it; restart it so it
+  # reads the patched one (the module itself is in $HOME/.jamovi, kept)
+  echo ">> docker: restarting $CONTAINER to load the patched module"
   docker restart "$CONTAINER" >/dev/null
+  if ! docker inspect -f '{{range .Mounts}}{{println .Destination}}{{end}}' "$CONTAINER" | grep -qx "$CHOME/.jamovi"; then
+    echo "!! docker: $CHOME/.jamovi is not a volume: the module is lost when the container is"
+    echo "!! recreated (down/up). See jamovi-skill's scripts/docker-setup.sh"
+  fi
   echo ">> docker: installed $MODULE; open Descriptives to verify there is only one entry"
 }
 
