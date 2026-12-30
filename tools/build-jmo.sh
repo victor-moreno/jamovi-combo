@@ -49,6 +49,13 @@ rm -f "$SOURCE"
 "$NODE" "$JMC" --build "$MODULE_DIR" --home "$APP" --jmo "$SOURCE"
 [ -f "$SOURCE" ] || { echo "error: jmc did not produce $SOURCE" >&2; exit 1; }
 
+# jmc drops addonFor: without it the jmvplus addons are broken menu entries of
+# their own. install.sh restores it, and so must a release.
+python3 "$ROOT/tools/fix-addon-menu.py" "$MODULE_DIR/jamovi" "$MODULE_DIR" "$SOURCE" "$MODULE"
+WANT="$(grep -l '^addonFor:' "$MODULE_DIR"/jamovi/*.a.yaml | wc -l | tr -d ' ')"
+GOT="$(unzip -p "$SOURCE" "$MODULE/jamovi.yaml" | grep -c 'addonFor:' || true)"
+[ "$WANT" = "$GOT" ] || { echo "error: $GOT of $WANT addons kept addonFor in $SOURCE" >&2; exit 1; }
+
 # jmc copies the R library cache under <module>/build/ into the artifact
 # wholesale, and that cache is reused across builds -- a package renamed in the
 # past leaves its old copy behind and ships silently. List what is bundled.
